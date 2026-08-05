@@ -1,0 +1,16 @@
+# Build outputs
+build/
+bin/
+
+# IDE configs
+.trae/
+.vscode/
+.idea/
+
+# Windows
+Thumbs.db
+Desktop.ini
+
+# Logs
+*.log
+dxhook.log
