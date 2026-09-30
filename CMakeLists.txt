@@ -4,6 +4,11 @@ project(sm_d3d11_proxy LANGUAGES CXX)
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 
+# 静态链接 CRT（/MT）。代理 DLL 要随游戏在本机加载，绝不能依赖目标机装有
+# Visual C++ 运行库（VCRUNTIME140 / MSVCP140 / UCRT）。若动态链接，老机器上
+# d3d11.dll 会加载失败，游戏转而报 "Unable to find a suitable graphics adapter"。
+set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
+
 if(NOT CMAKE_BUILD_TYPE)
   set(CMAKE_BUILD_TYPE Release)
 endif()
@@ -26,8 +31,6 @@ add_library(d3d11 SHARED
 set_target_properties(d3d11 PROPERTIES OUTPUT_NAME "d3d11")
 target_link_libraries(d3d11 PRIVATE dxgi)
 target_compile_definitions(d3d11 PRIVATE _CRT_SECURE_NO_WARNINGS)
-# 源码含中文注释，强制按 UTF-8 编译（避免 GBK 代码页误解析）
-target_compile_options(d3d11 PRIVATE /utf-8)
 # 通过 .def 导出，避免自动导出
 set_target_properties(d3d11 PROPERTIES WINDOWS_EXPORT_ALL_SYMBOLS OFF)
 
@@ -35,4 +38,18 @@ set_target_properties(d3d11 PROPERTIES WINDOWS_EXPORT_ALL_SYMBOLS OFF)
 add_executable(dxhook_test test/dxhook_test.cpp)
 target_link_libraries(dxhook_test PRIVATE user32)
 target_compile_definitions(dxhook_test PRIVATE _CRT_SECURE_NO_WARNINGS)
-target_compile_options(dxhook_test PRIVATE /utf-8)
+
+# ---- 工具链相关选项 ----
+# 源码含中文注释，必须按 UTF-8 解析（MSVC 默认 GBK 代码页会误解析）。
+# 两个产物都要能直接随游戏加载，因此任何工具链下都不得依赖外部运行库。
+foreach(_tgt d3d11 dxhook_test)
+  if(MSVC)
+    target_compile_options(${_tgt} PRIVATE /utf-8)
+  elseif(MINGW)
+    # 源码 UTF-8；否则会依赖 libstdc++-6.dll / libgcc_s_*.dll / libwinpthread-1.dll
+    target_compile_options(${_tgt} PRIVATE -finput-charset=UTF-8 -fexec-charset=UTF-8)
+    target_link_options(${_tgt} PRIVATE -static -static-libgcc -static-libstdc++)
+    # MinGW 默认给动态库加 lib 前缀（libd3d11.dll），游戏按 d3d11.dll 加载会找不到
+    set_target_properties(${_tgt} PROPERTIES PREFIX "")
+  endif()
+endforeach()

@@ -42,6 +42,22 @@
 
 1. **确认文件位置正确**：必须放在 `Release` 目录（与 `ScrapMechanic.exe` 同级），而不是游戏根目录
 2. **确认文件名正确**：必须为 `d3d11.dll`（全部小写）
+3. **确认位数匹配**：游戏是 64 位，`d3d11.dll` 也必须是 x64
+
+### 问题：报错变成「Unable to find a suitable graphics adapter」
+
+这通常意味着**代理 DLL 没有被加载成功**：游戏读不到本目录的 `d3d11.dll`，于是转报"找不到合适显卡适配器"
+（未安装代理前，游戏用的是系统自带 `d3d11.dll`，所以报的是另一条 feature level 错误）。
+
+按下面顺序排查：
+
+1. **确认代理确实运行了**：启动一次游戏后，检查 `Release` 目录下是否生成了 `dxhook.log`。
+   - 有 `dxhook.log` → 代理已加载并生效，请把日志内容发来进一步分析
+   - 没有 → 代理根本没加载，继续第 2 步
+2. **确认没有运行库依赖**：v1.1 起产物为静态 CRT（`/MT`），不依赖 `VCRUNTIME140.dll` / `MSVCP140.dll`。
+   可用 `dumpbin /dependents d3d11.dll` 自查，正常只应看到 `KERNEL32.dll`、`DXGI.dll`；
+   若出现 `VCRUNTIME140*` / `MSVCP140*` / `ucrtbase.dll`，说明拿到的是旧版，请重新编译。
+3. 若以上都正常，则说明该机显卡最高只支持 DirectX 10.0（低于 10.1），工具无法帮助。
 
 ### 问题：游戏启动后黑屏/闪退
 

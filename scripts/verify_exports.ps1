@@ -1,13 +1,39 @@
 # Compare named exports of the proxy d3d11.dll against System32 d3d11.dll.
 # Usage: powershell -ExecutionPolicy Bypass -File scripts\verify_exports.ps1
 param(
-    [string]$DumpBin = "E:\CodeEditor\VisualStudio\Community\VC\Tools\MSVC\14.38.33130\bin\Hostx64\x64\dumpbin.exe",
+    [string]$DumpBin = "",
     [string]$Proxy = "bin\d3d11.dll",
     [string]$System = "$env:WINDIR\System32\d3d11.dll"
 )
 
+# Locate dumpbin.exe automatically: PATH first, then newest VS install via vswhere.
+# NOTE: keep this file ASCII-only; Windows PowerShell 5.1 decodes BOM-less .ps1 as ANSI.
+function Find-DumpBin {
+    $cmd = Get-Command dumpbin.exe -ErrorAction SilentlyContinue
+    if ($cmd) { return $cmd.Source }
+
+    $vswhere = Join-Path ${env:ProgramFiles(x86)} "Microsoft Visual Studio\Installer\vswhere.exe"
+    if (Test-Path $vswhere) {
+        $root = & $vswhere -latest -products * `
+            -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 `
+            -property installationPath 2>$null
+        if ($root) {
+            $hit = Get-ChildItem (Join-Path $root "VC\Tools\MSVC") -Filter dumpbin.exe -Recurse `
+                       -ErrorAction SilentlyContinue |
+                   Where-Object { $_.FullName -match '\\Hostx64\\x64\\' } |
+                   Sort-Object FullName -Descending | Select-Object -First 1
+            if ($hit) { return $hit.FullName }
+        }
+    }
+    return $null
+}
+
+if (-not $DumpBin) { $DumpBin = Find-DumpBin }
 if (-not (Test-Path $Proxy)) { Write-Host "MISS: proxy not found: $Proxy"; exit 1 }
-if (-not (Test-Path $DumpBin)) { Write-Host "MISS: dumpbin not found: $DumpBin"; exit 1 }
+if (-not $DumpBin -or -not (Test-Path $DumpBin)) {
+    Write-Host "MISS: dumpbin not found; pass -DumpBin <path> or run from a VS developer prompt"
+    exit 1
+}
 
 function Get-Exports([string]$path) {
     & $DumpBin /exports $path |

@@ -1,5 +1,6 @@
 // dxhook_test：验证代理 d3d11.dll 的 Hook 生效
 // 通过 LoadLibrary 显式加载本目录下的 d3d11.dll（代理），验证：
+//  0) 对照组：加载 System32 的真实 d3d11.dll，记录同样请求下的原始级别
 //  1) D3D11CreateDevice(levels={10_0,9_3}) 返回 feature level >= 10_1（Hook 升级级别）
 //  2) D3D11CreateDevice(NULL levels) 沿用默认行为仍成功
 //  3) D3D11CreateDeviceAndSwapChain(levels={10_0,9_3}) 返回 feature level >= 10_1
@@ -39,6 +40,17 @@ static const char *LevelName(D3D_FEATURE_LEVEL l)
     }
 }
 
+// 从 System32 加载真实 d3d11.dll 作为对照（不经过代理，避免命中同目录的代理）
+static HMODULE LoadRealD3D11()
+{
+    wchar_t sysDir[MAX_PATH];
+    if (GetSystemDirectoryW(sysDir, MAX_PATH) == 0)
+        return nullptr;
+    wchar_t path[MAX_PATH];
+    swprintf_s(path, MAX_PATH, L"%s\\d3d11.dll", sysDir);
+    return LoadLibraryExW(path, nullptr, 0);
+}
+
 int main()
 {
     // 定位本 exe 所在目录下的 d3d11.dll（代理）
@@ -75,6 +87,30 @@ int main()
     D3D_FEATURE_LEVEL requested[] = {D3D_FEATURE_LEVEL_10_0, D3D_FEATURE_LEVEL_9_3};
     bool allPass = true;
 
+    // 0) 对照：真实 d3d11.dll 对同样的 {10_0,9_3} 请求返回什么级别。
+    //    用于区分「Hook 失效」与「本机硬件最高只有 10_0、工具无能为力」。
+    HMODULE realDll = LoadRealD3D11();
+    PFN_CreateDevice realCreateDevice =
+        realDll ? (PFN_CreateDevice)GetProcAddress(realDll, "D3D11CreateDevice") : nullptr;
+    D3D_FEATURE_LEVEL realLevel = D3D_FEATURE_LEVEL_9_1;
+    if (realCreateDevice)
+    {
+        ID3D11Device *dev = nullptr;
+        ID3D11DeviceContext *ctx = nullptr;
+        HRESULT hr = realCreateDevice(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr, 0,
+                                      requested, 2, D3D11_SDK_VERSION, &dev, &realLevel, &ctx);
+        printf("reference: real d3d11.dll levels={10_0,9_3} -> hr=0x%08X featureLevel=%s\n",
+               (UINT)hr, SUCCEEDED(hr) ? LevelName(realLevel) : "-");
+        if (dev)
+            dev->Release();
+        if (ctx)
+            ctx->Release();
+    }
+    else
+    {
+        printf("reference: real d3d11.dll unavailable, skipping comparison\n");
+    }
+
     // 1) Hook 必须把仅请求 {10_0,9_3} 的调用升级到 >= 10_1
     {
         D3D_FEATURE_LEVEL outLevel = D3D_FEATURE_LEVEL_9_1;
@@ -82,10 +118,17 @@ int main()
         ID3D11DeviceContext *ctx = nullptr;
         HRESULT hr = createDevice(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr, 0,
                                   requested, 2, D3D11_SDK_VERSION, &dev, &outLevel, &ctx);
-        printf("D3D11CreateDevice(levels={10_0,9_3}) -> hr=0x%08X featureLevel=%s\n",
+        printf("proxy:     D3D11CreateDevice(levels={10_0,9_3}) -> hr=0x%08X featureLevel=%s\n",
                (UINT)hr, SUCCEEDED(hr) ? LevelName(outLevel) : "-");
         bool ok = SUCCEEDED(hr) && outLevel >= D3D_FEATURE_LEVEL_10_1;
-        printf(ok ? "[PASS] level forced to >= 10_1\n" : "[FAIL] level still below 10_1\n");
+        if (ok)
+            printf("[PASS] level forced to >= 10_1 (real d3d11 returned %s)\n",
+                   realCreateDevice ? LevelName(realLevel) : "?");
+        else if (realCreateDevice && SUCCEEDED(hr) && outLevel == realLevel)
+            printf("[FAIL] no upgrade possible: this GPU's max feature level is %s (<10_1)\n",
+                   LevelName(outLevel));
+        else
+            printf("[FAIL] level still below 10_1\n");
         allPass = allPass && ok;
         if (dev)
             dev->Release();
@@ -156,6 +199,8 @@ int main()
     }
 
     FreeLibrary(proxy);
+    if (realDll)
+        FreeLibrary(realDll);
     printf(allPass ? "ALL PASS\n" : "SOME CHECKS FAILED\n");
     return allPass ? 0 : 1;
 }

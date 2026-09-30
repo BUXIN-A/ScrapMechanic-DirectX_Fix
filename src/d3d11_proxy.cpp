@@ -165,12 +165,15 @@ static const char *LevelName(D3D_FEATURE_LEVEL l)
 
 static void FormatLevels(char *out, size_t cap, const D3D_FEATURE_LEVEL *lv, UINT count)
 {
+    if (cap == 0)
+        return;
     out[0] = 0;
     for (UINT i = 0; i < count; i++)
     {
         char tmp[16];
-        _snprintf_s(tmp, sizeof(tmp), "%s%s", i ? "," : "", LevelName(lv[i]));
-        if (strlen(out) + strlen(tmp) + 2 >= cap)
+        // 4 参数形式（带 _TRUNCATE）：缓冲区不足时截断而非返回 -1 并清空缓冲
+        _snprintf_s(tmp, sizeof(tmp), _TRUNCATE, "%s%s", i ? "," : "", LevelName(lv[i]));
+        if (strlen(out) + strlen(tmp) + 1 >= cap)
             break;
         strcat_s(out, cap, tmp);
     }
@@ -188,6 +191,27 @@ static void ReleaseDeviceObjects(ID3D11Device **ppDev, ID3D11DeviceContext **ppC
         (*ppDev)->Release();
         *ppDev = nullptr;
     }
+}
+
+static void ReleaseSwapChain(IDXGISwapChain **ppSwap)
+{
+    if (ppSwap && *ppSwap)
+    {
+        (*ppSwap)->Release();
+        *ppSwap = nullptr;
+    }
+}
+
+// 结果是否可接受：创建成功，且调用方未索取级别（pOut==nullptr）或索取到的级别 >= 10_1。
+// 注意 pFeatureLevel 允许为 nullptr，此时无法校验级别，只要创建成功即视为通过。
+static bool Acceptable(HRESULT hr, const D3D_FEATURE_LEVEL *pOut)
+{
+    return SUCCEEDED(hr) && (pOut == nullptr || *pOut >= D3D_FEATURE_LEVEL_10_1);
+}
+
+static const char *LevelText(const D3D_FEATURE_LEVEL *pOut)
+{
+    return pOut ? LevelName(*pOut) : "(not requested)";
 }
 
 // 枚举全部 DXGI 适配器，探测可达到的最高 feature level，返回最佳适配器（已 AddRef）
@@ -260,60 +284,48 @@ extern "C" HRESULT WINAPI D3D11CreateDevice(
     if (!g_realCreateDevice)
         return E_FAIL;
 
+    // 一律把请求数组替换为合并后的超集（含 11_0/10_1/10_0...）。
+    // 调用方未指定级别时 D3D11 的默认数组与本合并数组等价，故行为不变。
     D3D_FEATURE_LEVEL merged[kMaxLevels];
     UINT mergedCount = 0;
-    const D3D_FEATURE_LEVEL *passLevels = pFeatureLevels;
-    UINT passCount = FeatureLevels;
-    if (pFeatureLevels != nullptr && FeatureLevels > 0)
-    {
-        MergeFeatureLevels(pFeatureLevels, FeatureLevels, merged, &mergedCount);
-        passLevels = merged;
-        passCount = mergedCount;
-    }
-    else
-    {
-        // 调用方未指定时沿用默认；同时准备一份合并数组供重试使用
-        MergeFeatureLevels(nullptr, 0, merged, &mergedCount);
-    }
+    MergeFeatureLevels(pFeatureLevels, FeatureLevels, merged, &mergedCount);
 
     char lvBuf[256];
-    FormatLevels(lvBuf, sizeof(lvBuf), passLevels, passCount);
-    Log("D3D11CreateDevice(adapter=%p, driver=%d, flags=0x%X) requested=[%s]",
+    FormatLevels(lvBuf, sizeof(lvBuf), merged, mergedCount);
+    Log("D3D11CreateDevice(adapter=%p, driver=%d, flags=0x%X) levels=[%s]",
         (void *)pAdapter, (int)DriverType, Flags, lvBuf);
 
-    HRESULT hr = g_realCreateDevice(pAdapter, DriverType, Software, Flags, passLevels, passCount,
+    HRESULT hr = g_realCreateDevice(pAdapter, DriverType, Software, Flags, merged, mergedCount,
                                     SDKVersion, ppDevice, pFeatureLevel, ppImmediateContext);
-    if (SUCCEEDED(hr) && pFeatureLevel && *pFeatureLevel >= D3D_FEATURE_LEVEL_10_1)
+    if (Acceptable(hr, pFeatureLevel))
     {
-        Log("  -> ok, feature level %s", LevelName(*pFeatureLevel));
+        Log("  -> ok, hr=0x%08X level=%s", (UINT)hr, LevelText(pFeatureLevel));
         return hr;
     }
 
-    D3D_FEATURE_LEVEL firstLevel = pFeatureLevel ? *pFeatureLevel : (D3D_FEATURE_LEVEL)0;
-    Log("  initial result hr=0x%08X level=%s (<10_1), retrying with best adapter",
-        (UINT)hr, pFeatureLevel ? LevelName(firstLevel) : "-");
+    Log("  initial hr=0x%08X level=%s (<10_1), retrying with best adapter",
+        (UINT)hr, LevelText(pFeatureLevel));
 
     ReleaseDeviceObjects(ppDevice, ppImmediateContext);
     IDXGIAdapter *best = FindBestAdapter(merged, mergedCount);
     if (best)
     {
-        hr = g_realCreateDevice(best, D3D_DRIVER_TYPE_UNKNOWN, nullptr, Flags, passLevels, passCount,
+        hr = g_realCreateDevice(best, D3D_DRIVER_TYPE_UNKNOWN, nullptr, Flags, merged, mergedCount,
                                 SDKVersion, ppDevice, pFeatureLevel, ppImmediateContext);
         best->Release();
-        if (SUCCEEDED(hr) && pFeatureLevel && *pFeatureLevel >= D3D_FEATURE_LEVEL_10_1)
+        if (Acceptable(hr, pFeatureLevel))
         {
-            Log("  -> ok via best adapter, feature level %s", LevelName(*pFeatureLevel));
+            Log("  -> ok via best adapter, level=%s", LevelText(pFeatureLevel));
             return hr;
         }
-        Log("  retry via best adapter still hr=0x%08X level=%s, falling back to WARP",
-            (UINT)hr, pFeatureLevel ? LevelName(*pFeatureLevel) : "-");
+        Log("  best-adapter retry hr=0x%08X level=%s, falling back to WARP",
+            (UINT)hr, LevelText(pFeatureLevel));
+        ReleaseDeviceObjects(ppDevice, ppImmediateContext);
     }
 
-    ReleaseDeviceObjects(ppDevice, ppImmediateContext);
-    hr = g_realCreateDevice(nullptr, D3D_DRIVER_TYPE_WARP, nullptr, Flags, passLevels, passCount,
+    hr = g_realCreateDevice(nullptr, D3D_DRIVER_TYPE_WARP, nullptr, Flags, merged, mergedCount,
                             SDKVersion, ppDevice, pFeatureLevel, ppImmediateContext);
-    Log("  WARP fallback hr=0x%08X level=%s", (UINT)hr,
-        pFeatureLevel ? LevelName(*pFeatureLevel) : "-");
+    Log("  WARP fallback hr=0x%08X level=%s", (UINT)hr, LevelText(pFeatureLevel));
     return hr;
 }
 
@@ -330,70 +342,49 @@ extern "C" HRESULT WINAPI D3D11CreateDeviceAndSwapChain(
 
     D3D_FEATURE_LEVEL merged[kMaxLevels];
     UINT mergedCount = 0;
-    const D3D_FEATURE_LEVEL *passLevels = pFeatureLevels;
-    UINT passCount = FeatureLevels;
-    if (pFeatureLevels != nullptr && FeatureLevels > 0)
-    {
-        MergeFeatureLevels(pFeatureLevels, FeatureLevels, merged, &mergedCount);
-        passLevels = merged;
-        passCount = mergedCount;
-    }
-    else
-    {
-        MergeFeatureLevels(nullptr, 0, merged, &mergedCount);
-    }
+    MergeFeatureLevels(pFeatureLevels, FeatureLevels, merged, &mergedCount);
 
     char lvBuf[256];
-    FormatLevels(lvBuf, sizeof(lvBuf), passLevels, passCount);
-    Log("D3D11CreateDeviceAndSwapChain(adapter=%p, driver=%d, flags=0x%X) requested=[%s]",
+    FormatLevels(lvBuf, sizeof(lvBuf), merged, mergedCount);
+    Log("D3D11CreateDeviceAndSwapChain(adapter=%p, driver=%d, flags=0x%X) levels=[%s]",
         (void *)pAdapter, (int)DriverType, Flags, lvBuf);
 
     HRESULT hr = g_realCreateDeviceAndSwapChain(
-        pAdapter, DriverType, Software, Flags, passLevels, passCount, SDKVersion,
+        pAdapter, DriverType, Software, Flags, merged, mergedCount, SDKVersion,
         pSwapChainDesc, ppSwapChain, ppDevice, pFeatureLevel, ppImmediateContext);
-    if (SUCCEEDED(hr) && pFeatureLevel && *pFeatureLevel >= D3D_FEATURE_LEVEL_10_1)
+    if (Acceptable(hr, pFeatureLevel))
     {
-        Log("  -> ok, feature level %s", LevelName(*pFeatureLevel));
+        Log("  -> ok, hr=0x%08X level=%s", (UINT)hr, LevelText(pFeatureLevel));
         return hr;
     }
 
-    D3D_FEATURE_LEVEL firstLevel = pFeatureLevel ? *pFeatureLevel : (D3D_FEATURE_LEVEL)0;
-    Log("  initial result hr=0x%08X level=%s (<10_1), retrying with best adapter",
-        (UINT)hr, pFeatureLevel ? LevelName(firstLevel) : "-");
+    Log("  initial hr=0x%08X level=%s (<10_1), retrying with best adapter",
+        (UINT)hr, LevelText(pFeatureLevel));
 
     ReleaseDeviceObjects(ppDevice, ppImmediateContext);
-    if (ppSwapChain && *ppSwapChain)
-    {
-        (*ppSwapChain)->Release();
-        *ppSwapChain = nullptr;
-    }
+    ReleaseSwapChain(ppSwapChain);
     IDXGIAdapter *best = FindBestAdapter(merged, mergedCount);
     if (best)
     {
         hr = g_realCreateDeviceAndSwapChain(
-            best, D3D_DRIVER_TYPE_UNKNOWN, nullptr, Flags, passLevels, passCount, SDKVersion,
+            best, D3D_DRIVER_TYPE_UNKNOWN, nullptr, Flags, merged, mergedCount, SDKVersion,
             pSwapChainDesc, ppSwapChain, ppDevice, pFeatureLevel, ppImmediateContext);
         best->Release();
-        if (SUCCEEDED(hr) && pFeatureLevel && *pFeatureLevel >= D3D_FEATURE_LEVEL_10_1)
+        if (Acceptable(hr, pFeatureLevel))
         {
-            Log("  -> ok via best adapter, feature level %s", LevelName(*pFeatureLevel));
+            Log("  -> ok via best adapter, level=%s", LevelText(pFeatureLevel));
             return hr;
         }
-        Log("  retry via best adapter still hr=0x%08X level=%s, falling back to WARP",
-            (UINT)hr, pFeatureLevel ? LevelName(*pFeatureLevel) : "-");
+        Log("  best-adapter retry hr=0x%08X level=%s, falling back to WARP",
+            (UINT)hr, LevelText(pFeatureLevel));
+        ReleaseDeviceObjects(ppDevice, ppImmediateContext);
+        ReleaseSwapChain(ppSwapChain);
     }
 
-    ReleaseDeviceObjects(ppDevice, ppImmediateContext);
-    if (ppSwapChain && *ppSwapChain)
-    {
-        (*ppSwapChain)->Release();
-        *ppSwapChain = nullptr;
-    }
     hr = g_realCreateDeviceAndSwapChain(
-        nullptr, D3D_DRIVER_TYPE_WARP, nullptr, Flags, passLevels, passCount, SDKVersion,
+        nullptr, D3D_DRIVER_TYPE_WARP, nullptr, Flags, merged, mergedCount, SDKVersion,
         pSwapChainDesc, ppSwapChain, ppDevice, pFeatureLevel, ppImmediateContext);
-    Log("  WARP fallback hr=0x%08X level=%s", (UINT)hr,
-        pFeatureLevel ? LevelName(*pFeatureLevel) : "-");
+    Log("  WARP fallback hr=0x%08X level=%s", (UINT)hr, LevelText(pFeatureLevel));
     return hr;
 }
 
@@ -404,9 +395,9 @@ extern "C" HRESULT WINAPI D3D11CreateDeviceAndSwapChain(
     extern "C" void *Name(void *a1, void *a2, void *a3, void *a4, void *a5,                    \
                           void *a6, void *a7, void *a8, void *a9, void *a10)                   \
     {                                                                                          \
+        static std::once_flag once;                                                            \
         static FARPROC real = nullptr;                                                         \
-        if (!real)                                                                             \
-            real = GetRealProc(#Name);                                                         \
+        std::call_once(once, []() { real = GetRealProc(#Name); });                             \
         if (!real)                                                                             \
             return nullptr;                                                                    \
         typedef void *(*Fn)(void *, void *, void *, void *, void *, void *, void *, void *,    \

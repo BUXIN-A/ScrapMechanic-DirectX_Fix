@@ -29,14 +29,20 @@ cmake --build build --config Release
 - `bin/d3d11.dll` —— 代理 DLL（部署用）
 - `bin/dxhook_test.exe` —— 自检工具
 
+两个产物均**静态链接 CRT（`/MT`）**，因此不依赖目标机上是否安装 Visual C++ 运行库
+（`VCRUNTIME140.dll` / `MSVCP140.dll`）。可用 `dumpbin /dependents bin\d3d11.dll` 自查，
+正常只会看到 `KERNEL32.dll` 与 `DXGI.dll`。
+
 ## 自检
 
 ```powershell
 .\bin\dxhook_test.exe
 ```
 
-预期输出（全部 PASS、退出码 0）：以 `{10_0, 9_3}` 请求时返回 `featureLevel=11_0`，
+预期输出（全部 PASS、退出码 0）：先打印一行 `reference:` 对照——这是**系统真实 d3d11.dll**
+在同样 `{10_0, 9_3}` 请求下返回的原始级别；随后 `proxy:` 行显示代理把级别提升到 `11_0`。
 `NULL` 级别直通正常，`D3D11CreateDeviceAndSwapChain` 同样被升级。
+若 `proxy:` 与 `reference:` 级别相同且低于 `10_1`，说明本机显卡本身最高只到 `10_0`，工具无能为力。
 
 ## 部署
 
