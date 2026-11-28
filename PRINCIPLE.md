@@ -86,6 +86,11 @@ HMODULE real = LoadLibraryExW(realPath, nullptr, 0);
 
 **为什么用完整路径？**
 - 如果用裸文件名 `LoadLibrary(L"d3d11.dll")`，加载器会按基名搜索，找到**已加载的我们自身**，导致递归调用栈溢出。
+- 同理，`dxgi.dll` 也按完整路径加载 `System32\dxgi.dll`（v1.2 起），
+  否则游戏目录里 DXVK 的 `dxgi.dll` 会顶掉系统实现，我们就会枚举到 DXVK 的适配器，
+  再把这种外部对象喂给系统 `d3d11` —— 典型结果是 `DXGI_ERROR_UNSUPPORTED` 或直接崩溃。
+- 由于改用 `LoadLibrary + GetProcAddress` 取 `CreateDXGIFactory1`，v1.2 的产物**不再有 `dxgi.dll` 导入**，
+  `dumpbin /dependents d3d11.dll` 只剩 `KERNEL32.dll`。
 
 ### 3. 导出函数转发
 
@@ -194,6 +199,44 @@ IDXGIAdapter *FindBestAdapter(const D3D_FEATURE_LEVEL *levels, UINT count)
 }
 ```
 
+#### 4.4 交换链参数降级（v1.2）
+
+`D3D11CreateDeviceAndSwapChain` 返回 `0x887A0004` 并不一定是 feature level 的问题，
+也可能是交换链描述本身不受支持。v1.2 会保留原描述再构造一份"降级描述"：
+
+```cpp
+if (d->SampleDesc.Count != 1 || d->SampleDesc.Quality != 0) { /* 采样降为 1/0 */ }
+if ((UINT)d->SwapEffect >= 3) { d->SwapEffect = DXGI_SWAP_EFFECT_DISCARD; } // FLIP -> Blt
+if (d->BufferCount < 1) { d->BufferCount = 1; }
+if (!d->Windowed) { d->Windowed = TRUE; }                 // 先建窗口化，避免独占全屏模式不支持
+if (d->BufferDesc.Format == DXGI_FORMAT_UNKNOWN) { /* B8G8R8A8_UNORM */ }
+d->Flags &= ~DXGI_SWAP_CHAIN_FLAG_ALLOW_MODE_SWITCH;
+```
+
+#### 4.5 回退阶梯（v1.2）
+
+`D3D11CreateDeviceAndSwapChain` 的尝试顺序（每一步都写日志，成功即返回）：
+
+| 顺序 | tag | 适配器 | 交换链描述 |
+|---|---|---|---|
+| 1 | `caller-params` | 调用方传入 | 调用方原始 |
+| 2 | `best-adapter` | 系统枚举最佳 | 调用方原始 |
+| 3 | `best-adapter+degraded-desc` | 系统枚举最佳 | 降级后 |
+| 4 | `default-hardware+degraded-desc` | 默认硬件 | 降级后 |
+| 5 | `warp` | WARP（软件） | 降级后 |
+
+`D3D11CreateDevice` 同理，只是没有交换链描述：`caller-params` → `best-adapter`
+→ `default-hardware` → `warp`。
+
+#### 4.6 外部适配器防护（v1.2）
+
+调用方传进来的 `IDXGIAdapter*` 可能来自被劫持的 `dxgi.dll`。在把它转发给系统 `d3d11` 之前：
+
+1. 用 SEH 包住 `GetDesc`，对象非法时不会崩溃；
+2. 比对返回的 `AdapterLuid` 是否出现在系统适配器列表中。
+
+任一检查失败即判定为"外部对象"，丢弃它并改用系统枚举的适配器，同时在日志里打 `WARNING`。
+
 ---
 
 ## 为什么不修改游戏本身
@@ -236,6 +279,21 @@ swprintf_s(realPath, L"%s\\d3d11.dll", sysDir);
 LoadLibraryExW(realPath, nullptr, 0);
 ```
 
+#### 问题 3：0x887A0004 仍然失败（v1.2）
+
+**现象**：用户反馈装上代理后仍然报
+`D3D11CreateDeviceAndSwapChain failed. Error code: 0x887a0004`。
+
+**排查结论**：v1.1 只改了 feature level 数组，日志也只记合并后的数组，
+所以既无法判断代理是否被加载，也无法判断失败发生在适配器、交换链描述还是 feature level 上。
+
+**解决**：
+1. `DllMain` 写加载标记，区分"没加载"与"加载了但失败"；
+2. 日志补全原始级别请求、适配器清单/调用方适配器描述、交换链参数、每步 `HRESULT`；
+3. 增加交换链参数降级重试与 WARP 兜底；
+4. 解除 `dxgi.dll` 依赖并检测 DXVK 等转发层残留，
+   对非系统 DXGI 适配器对象自动丢弃（混合栈会让系统 `d3d11` 直接返回 `DXGI_ERROR_UNSUPPORTED`）。
+
 ---
 
 ## 验证方法
@@ -258,18 +316,28 @@ scripts\verify_exports.ps1
 .\bin\dxhook_test.exe
 ```
 
-测试用例：
+输出先打印环境报告（生效的 `d3d11.dll` / `dxgi.dll` 路径、被劫持的同名文件、每个适配器的最高级别），
+再执行用例：
+
 - 以 `{10_0, 9_3}` 请求 → 返回 `11_0`（证明 Hook 升级生效）
 - 以 `NULL` 级别请求 → 正常返回（证明默认行为保留）
 - `D3D11CreateDeviceAndSwapChain` 同样生效
+- 模拟游戏调用（自带适配器 + `D3D_DRIVER_TYPE_UNKNOWN` + 含 `11_1` 的数组）成功
 
 ### 3. 实际游戏日志
 
 游戏启动后，检查 `dxhook.log`：
 
 ```
-[2026-08-01 23:26:50] D3D11CreateDevice(...) requested=[11_0,10_1,10_0,...]
-[2026-08-01 23:26:50]   -> ok, feature level 11_0
+[2026-11-28 17:23:29] ===== proxy d3d11.dll v1.2 loaded: pid=34136 =====
+[2026-11-28 17:23:29]   loaded dxgi.dll    : C:\WINDOWS\SYSTEM32\dxgi.dll
+[2026-11-28 17:23:29]   [0] 'NVIDIA GeForce ...' vendor=0x10DE device=0x1380 ...
+[2026-11-28 17:23:31] D3D11CreateDeviceAndSwapChain(adapter=..., driver=0, flags=0x0, sdk=7)
+[2026-11-28 17:23:31]   caller levels: [11_1,11_0,10_1,10_0,9_3,9_2,9_1]
+[2026-11-28 17:23:31]   merged levels: [11_1,11_0,10_1,10_0,9_3,9_2,9_1]
+[2026-11-28 17:23:31]   swapchain: fmt=87 size=320x200 count=1 usage=0x20 effect=0 sample=1/0 ...
+[2026-11-28 17:23:31]   [caller-params] adapter=... driver=0 -> hr=0x00000000(S_OK) level=11_0
+[2026-11-28 17:23:31]   RESULT: ok via caller-params, level=11_0
 ```
 
 ---

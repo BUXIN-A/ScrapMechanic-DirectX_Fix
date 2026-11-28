@@ -1,44 +1,94 @@
-// d3d11.dll 代理：强制 D3D11 feature level >= 10.1
-// 用途：修复 Scrap Mechanic "DirectX feature level 10.1 or higher is required" 报错。
-// 原理：放置于游戏目录，游戏启动时优先加载本 DLL；
-//       本 DLL 将 D3D11CreateDevice / D3D11CreateDeviceAndSwapChain 的请求级别
-//       合并为 {11_0, 10_1, 10_0, 9_3, 9_2, 9_1} 传递给真实 d3d11.dll；
-//       若返回级别 < 10_1 则枚举 DXGI 适配器选取最佳适配器重试，仍失败回退 WARP。
-//       其余 49 个导出为通用转发桩（x64 统一 ABI，10 参数位安全转发）。
+// d3d11.dll 代理 v1.2：强制 D3D11 feature level >= 10.1，并在设备/交换链创建失败时逐级回退
+//
+// 用途：修复 Scrap Mechanic 启动报错
+//   "DirectX feature level 10.1 or higher is required"
+// 以及渲染设备创建失败（D3D11CreateDeviceAndSwapChain 返回 0x887A0004 等）。
+//
+// 原理：放置于游戏目录，游戏启动时优先加载本 DLL：
+//   1) 把 feature level 请求合并为 {11_0, 10_1, 10_0, 9_3, ...} 超集；
+//   2) 失败时按阶梯重试：调用方参数 → 系统枚举的最佳适配器 → 降级交换链参数
+//      → 默认硬件设备 → WARP（软件渲染）；
+//   3) 不再静态依赖游戏目录里的 dxgi.dll，改为全路径加载 System32\dxgi.dll，
+//      避免被 DXVK 等转发层劫持后把外部适配器对象喂给系统 d3d11
+//      （这种混合栈的典型症状就是 DXGI_ERROR_UNSUPPORTED / 崩溃）；
+//   4) 全过程写入 dxhook.log：加载标记、模块来源、适配器清单、调用方原始与合并后的
+//      feature level、交换链参数、每一次尝试的 HRESULT 与结论。
+//   其余 49 个导出为通用转发桩（x64 统一 ABI，10 参数位安全转发）。
 
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
 #include <d3d11.h>
 #include <dxgi.h>
+#include <cstdarg>
 #include <cstdio>
 #include <cstring>
 #include <cwchar>
 #include <mutex>
 #include <algorithm>
 
+static const char *kVersion = "1.2";
+
 // ======================= 日志 =======================
 static wchar_t g_logPath[MAX_PATH];
+static wchar_t g_selfPath[MAX_PATH];
 static std::mutex g_logMutex;
 
-static void LogInit()
+static void WideToAnsi(const wchar_t *src, char *dst, size_t cap)
 {
-    if (g_logPath[0] != 0)
+    if (!dst || cap == 0)
         return;
-    wchar_t path[MAX_PATH];
-    DWORD n = GetModuleFileNameW(GetModuleHandleW(L"d3d11.dll"), path, MAX_PATH);
-    if (n == 0 || n >= MAX_PATH)
+    dst[0] = 0;
+    if (!src || !src[0])
         return;
-    wchar_t *slash = wcsrchr(path, L'\\');
-    if (slash)
-        *slash = 0;
-    swprintf_s(g_logPath, MAX_PATH, L"%s\\dxhook.log", path);
+    if (WideCharToMultiByte(CP_ACP, 0, src, -1, dst, (int)cap, nullptr, nullptr) == 0)
+        dst[0] = 0;
+}
+
+// 由模块文件路径推出日志路径（<模块目录>\dxhook.log）
+static void SetLogPathFromModule(const wchar_t *moduleFile)
+{
+    wchar_t tmp[MAX_PATH];
+    if (!moduleFile || !moduleFile[0])
+        return;
+    wcsncpy_s(tmp, moduleFile, _TRUNCATE);
+    wchar_t *slash = wcsrchr(tmp, L'\\');
+    if (!slash)
+        return;
+    *slash = 0;
+    swprintf_s(g_logPath, MAX_PATH, L"%s\\dxhook.log", tmp);
+}
+
+// DllMain 里不能进 CRT、不能加锁，只用裸 Win32 追加一行
+static void RawLog(const char *text)
+{
+    if (g_logPath[0] == 0 || !text)
+        return;
+    HANDLE h = CreateFileW(g_logPath, FILE_APPEND_DATA, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                           nullptr, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (h == INVALID_HANDLE_VALUE)
+        return;
+    SetFilePointer(h, 0, nullptr, FILE_END);
+    DWORD written = 0;
+    WriteFile(h, text, (DWORD)lstrlenA(text), &written, nullptr);
+    WriteFile(h, "\r\n", 2, &written, nullptr);
+    CloseHandle(h);
+}
+
+static void RawLogStamp(const char *text)
+{
+    SYSTEMTIME st;
+    char line[1024];
+    GetLocalTime(&st);
+    _snprintf_s(line, sizeof(line), _TRUNCATE, "[%04u-%02u-%02u %02u:%02u:%02u] %s",
+                st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond, text);
+    RawLog(line);
 }
 
 static void Log(const char *fmt, ...)
 {
-    if (g_logPath[0] == 0)
+    if (g_logPath[0] == 0 || !fmt)
         return;
-    char buf[1024];
+    char buf[2048];
     SYSTEMTIME st;
     GetLocalTime(&st);
     int head = _snprintf_s(buf, sizeof(buf), _TRUNCATE,
@@ -62,88 +112,36 @@ static void Log(const char *fmt, ...)
     }
 }
 
-// ======================= 真实 d3d11.dll =======================
-typedef HRESULT(WINAPI *PFN_D3D11CreateDevice)(
-    IDXGIAdapter *, D3D_DRIVER_TYPE, HMODULE, UINT,
-    const D3D_FEATURE_LEVEL *, UINT, UINT,
-    ID3D11Device **, D3D_FEATURE_LEVEL *, ID3D11DeviceContext **);
-
-typedef HRESULT(WINAPI *PFN_D3D11CreateDeviceAndSwapChain)(
-    IDXGIAdapter *, D3D_DRIVER_TYPE, HMODULE, UINT,
-    const D3D_FEATURE_LEVEL *, UINT, UINT,
-    const DXGI_SWAP_CHAIN_DESC *, IDXGISwapChain **,
-    ID3D11Device **, D3D_FEATURE_LEVEL *, ID3D11DeviceContext **);
-
-static HMODULE g_realD3D11 = nullptr;
-static PFN_D3D11CreateDevice g_realCreateDevice = nullptr;
-static PFN_D3D11CreateDeviceAndSwapChain g_realCreateDeviceAndSwapChain = nullptr;
-
-static void EnsureInit()
+// ======================= 错误码 / 级别名 =======================
+static const char *HrName(HRESULT hr)
 {
-    static std::once_flag once;
-    std::call_once(once, []() {
-        LogInit();
-        // 必须用 System32 的完整路径加载真实 d3d11.dll：
-        // 裸文件名 "d3d11.dll" 会被加载器按基名命中已加载的"我们自己的代理"，
-        // 导致真实函数指针指向自身、无限递归。
-        wchar_t sysDir[MAX_PATH];
-        if (GetSystemDirectoryW(sysDir, MAX_PATH) == 0)
-        {
-            Log("FATAL: GetSystemDirectoryW failed");
-            return;
-        }
-        wchar_t realPath[MAX_PATH];
-        swprintf_s(realPath, MAX_PATH, L"%s\\d3d11.dll", sysDir);
-        g_realD3D11 = LoadLibraryExW(realPath, nullptr, 0);
-        if (g_realD3D11)
-        {
-            g_realCreateDevice = (PFN_D3D11CreateDevice)GetProcAddress(g_realD3D11, "D3D11CreateDevice");
-            g_realCreateDeviceAndSwapChain = (PFN_D3D11CreateDeviceAndSwapChain)GetProcAddress(
-                g_realD3D11, "D3D11CreateDeviceAndSwapChain");
-        }
-        if (!g_realCreateDevice || !g_realCreateDeviceAndSwapChain)
-            Log("FATAL: failed to resolve real D3D11CreateDevice* from %ls (real d3d11=%p)",
-                realPath, (void *)g_realD3D11);
-    });
+    switch ((UINT)hr)
+    {
+    case 0x00000000: return "S_OK";
+    case 0x887A0001: return "DXGI_ERROR_INVALID_CALL";
+    case 0x887A0002: return "DXGI_ERROR_NOT_FOUND";
+    case 0x887A0004: return "DXGI_ERROR_UNSUPPORTED";
+    case 0x887A0005: return "DXGI_ERROR_DEVICE_REMOVED";
+    case 0x887A0006: return "DXGI_ERROR_DEVICE_HUNG";
+    case 0x887A0007: return "DXGI_ERROR_DEVICE_RESET";
+    case 0x887A0020: return "DXGI_ERROR_DRIVER_INTERNAL_ERROR";
+    case 0x887A0022: return "DXGI_ERROR_NOT_CURRENTLY_AVAILABLE";
+    case 0x80070057: return "E_INVALIDARG";
+    case 0x80070005: return "E_ACCESSDENIED";
+    case 0x8007000E: return "E_OUTOFMEMORY";
+    case 0x80004005: return "E_FAIL";
+    case 0x80004001: return "E_NOTIMPL";
+    default:         return "";
+    }
 }
 
-// 其余导出的真实地址（首次使用时解析）
-static FARPROC GetRealProc(const char *name)
+static void LogHr(const char *label, HRESULT hr)
 {
-    EnsureInit();
-    if (!g_realD3D11)
-        return nullptr;
-    return GetProcAddress(g_realD3D11, name);
-}
-
-// ======================= feature level 合并 =======================
-static const int kMaxLevels = 16;
-
-static void MergeFeatureLevels(const D3D_FEATURE_LEVEL *req, UINT reqCount,
-                               D3D_FEATURE_LEVEL *out, UINT *outCount)
-{
-    static const D3D_FEATURE_LEVEL ladder[] = {
-        D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_10_1, D3D_FEATURE_LEVEL_10_0,
-        D3D_FEATURE_LEVEL_9_3, D3D_FEATURE_LEVEL_9_2, D3D_FEATURE_LEVEL_9_1};
-    D3D_FEATURE_LEVEL buf[kMaxLevels];
-    UINT n = 0;
-
-    auto add = [&](D3D_FEATURE_LEVEL lv) {
-        for (UINT i = 0; i < n; i++)
-            if (buf[i] == lv)
-                return;
-        if (n < kMaxLevels)
-            buf[n++] = lv;
-    };
-
-    for (UINT i = 0; i < reqCount; i++)
-        add(req[i]);
-    for (D3D_FEATURE_LEVEL lv : ladder)
-        add(lv);
-
-    std::sort(buf, buf + n, [](D3D_FEATURE_LEVEL a, D3D_FEATURE_LEVEL b) { return a > b; });
-    memcpy(out, buf, n * sizeof(D3D_FEATURE_LEVEL));
-    *outCount = n;
+    const char *n = HrName(hr);
+    if (n[0])
+        Log("  %s: hr=0x%08X (%s)", label, (UINT)hr, n);
+    else
+        Log("  %s: hr=0x%08X", label, (UINT)hr);
 }
 
 static const char *LevelName(D3D_FEATURE_LEVEL l)
@@ -179,6 +177,341 @@ static void FormatLevels(char *out, size_t cap, const D3D_FEATURE_LEVEL *lv, UIN
     }
 }
 
+static void LogLevels(const char *label, const D3D_FEATURE_LEVEL *lv, UINT count)
+{
+    if (!lv || count == 0)
+    {
+        Log("  %s: (null/empty -> D3D11 default)", label);
+        return;
+    }
+    char buf[256];
+    FormatLevels(buf, sizeof(buf), lv, count);
+    Log("  %s: [%s]", label, buf);
+}
+
+static const char *LevelText(const D3D_FEATURE_LEVEL *pOut)
+{
+    return pOut ? LevelName(*pOut) : "(not requested)";
+}
+
+// ======================= 真实系统模块 =======================
+typedef HRESULT(WINAPI *PFN_D3D11CreateDevice)(
+    IDXGIAdapter *, D3D_DRIVER_TYPE, HMODULE, UINT,
+    const D3D_FEATURE_LEVEL *, UINT, UINT,
+    ID3D11Device **, D3D_FEATURE_LEVEL *, ID3D11DeviceContext **);
+
+typedef HRESULT(WINAPI *PFN_D3D11CreateDeviceAndSwapChain)(
+    IDXGIAdapter *, D3D_DRIVER_TYPE, HMODULE, UINT,
+    const D3D_FEATURE_LEVEL *, UINT, UINT,
+    const DXGI_SWAP_CHAIN_DESC *, IDXGISwapChain **,
+    ID3D11Device **, D3D_FEATURE_LEVEL *, ID3D11DeviceContext **);
+
+typedef HRESULT(WINAPI *PFN_CreateDXGIFactory1)(REFIID, void **);
+
+static HMODULE g_realD3D11 = nullptr;
+static HMODULE g_realDxgi = nullptr;
+static PFN_D3D11CreateDevice g_realCreateDevice = nullptr;
+static PFN_D3D11CreateDeviceAndSwapChain g_realCreateDeviceAndSwapChain = nullptr;
+static PFN_CreateDXGIFactory1 g_createFactory1 = nullptr;
+
+static HMODULE LoadSystemModule(const wchar_t *fileName)
+{
+    wchar_t sysDir[MAX_PATH];
+    if (GetSystemDirectoryW(sysDir, MAX_PATH) == 0)
+        return nullptr;
+    wchar_t path[MAX_PATH];
+    swprintf_s(path, MAX_PATH, L"%s\\%s", sysDir, fileName);
+    // 必须用 System32 完整路径：裸文件名会命中游戏目录里同名的
+    // 代理自身或第三方转发层（DXVK 的 dxgi.dll），导致递归或混合栈。
+    return LoadLibraryExW(path, nullptr, 0);
+}
+
+static void LogModuleOf(const char *name)
+{
+    wchar_t wn[64];
+    MultiByteToWideChar(CP_ACP, 0, name, -1, wn, 64);
+    HMODULE m = GetModuleHandleW(wn);
+    if (!m)
+    {
+        Log("  loaded %-12s: (not loaded)", name);
+        return;
+    }
+    wchar_t p[MAX_PATH];
+    if (GetModuleFileNameW(m, p, MAX_PATH) == 0)
+        p[0] = 0;
+    char a[MAX_PATH * 2];
+    WideToAnsi(p, a, sizeof(a));
+    Log("  loaded %-12s: %s", name, a);
+}
+
+// 游戏目录里若残留第三方图形转发层，会劫持同名系统 DLL，必须显式报出来
+static void LogShadowingFiles()
+{
+    static const wchar_t *kNames[] = {L"dxgi.dll", L"d3d10core.dll", L"d3d9.dll", L"d3d12.dll"};
+    wchar_t dir[MAX_PATH];
+    wcsncpy_s(dir, g_selfPath, _TRUNCATE);
+    wchar_t *slash = wcsrchr(dir, L'\\');
+    if (!slash)
+        return;
+    *slash = 0;
+    for (const wchar_t *n : kNames)
+    {
+        wchar_t p[MAX_PATH];
+        swprintf_s(p, MAX_PATH, L"%s\\%s", dir, n);
+        if (GetFileAttributesW(p) == INVALID_FILE_ATTRIBUTES)
+            continue;
+        char an[MAX_PATH * 2];
+        WideToAnsi(p, an, sizeof(an));
+        Log("  WARNING: local copy shadows system DLL: %s", an);
+        Log("  WARNING:   this usually comes from DXVK or another translation layer;");
+        Log("  WARNING:   mixing it with the system d3d11 gives DXGI_ERROR_UNSUPPORTED or crashes;");
+        Log("  WARNING:   remove it when using this proxy.");
+    }
+}
+
+// 其余导出的真实地址（首次使用时解析）
+static void EnsureInit();
+
+static FARPROC GetRealProc(const char *name)
+{
+    EnsureInit();
+    if (!g_realD3D11)
+        return nullptr;
+    return GetProcAddress(g_realD3D11, name);
+}
+
+// ======================= 适配器探测 =======================
+static bool SafeGetAdapterDesc(IDXGIAdapter *adapter, DXGI_ADAPTER_DESC *desc)
+{
+    if (!adapter || !desc)
+        return false;
+    BOOL ok = FALSE;
+    // 调用方传入的适配器可能来自被劫持的 dxgi.dll（DXVK），其对象不是系统适配器，
+    // 直接调用其虚函数会崩溃。用 SEH 兜住，既保证存活又能据此判定"外部对象"。
+    __try
+    {
+        ok = SUCCEEDED(adapter->GetDesc(desc)) ? TRUE : FALSE;
+    }
+    __except (EXCEPTION_EXECUTE_HANDLER)
+    {
+        ok = FALSE;
+    }
+    return ok != FALSE;
+}
+
+static IDXGIFactory1 *CreateSystemFactory()
+{
+    if (!g_createFactory1)
+        return nullptr;
+    IDXGIFactory1 *factory = nullptr;
+    HRESULT hr = g_createFactory1(__uuidof(IDXGIFactory1), (void **)&factory);
+    if (FAILED(hr))
+    {
+        Log("  CreateDXGIFactory1 failed hr=0x%08X(%s)", (UINT)hr, HrName(hr));
+        return nullptr;
+    }
+    return factory;
+}
+
+static UINT CountAdapterOutputs(IDXGIAdapter1 *adapter)
+{
+    UINT n = 0;
+    for (UINT i = 0;; i++)
+    {
+        IDXGIOutput *out = nullptr;
+        HRESULT hr = adapter->EnumOutputs(i, &out);
+        if (hr == DXGI_ERROR_NOT_FOUND)
+            break;
+        if (FAILED(hr))
+            break;
+        n++;
+        if (out)
+            out->Release();
+    }
+    return n;
+}
+
+// 判定调用方传入的适配器是否为系统 DXGI 适配器，并把信息写进日志。
+// 返回 false 表示不能把它转给系统 d3d11（必须先换成系统枚举出的适配器）。
+static bool LogCallerAdapter(IDXGIAdapter *adapter)
+{
+    if (!adapter)
+    {
+        Log("  caller adapter: (null -> default adapter)");
+        return true;
+    }
+
+    DXGI_ADAPTER_DESC d = {};
+    if (!SafeGetAdapterDesc(adapter, &d))
+    {
+        Log("  caller adapter: %p -> GetDesc FAILED", (void *)adapter);
+        Log("  WARNING: caller adapter is not a system DXGI object");
+        Log("  WARNING:   (dxgi.dll is probably replaced by DXVK or a similar layer).");
+        Log("  WARNING: ignored it and will use a system-enumerated adapter instead.");
+        return false;
+    }
+
+    char name[256];
+    WideToAnsi(d.Description, name, sizeof(name));
+    Log("  caller adapter: %p '%s' vendor=0x%04X device=0x%04X vram=%lluMB luid=%08lX:%08lX",
+        (void *)adapter, name, d.VendorId, d.DeviceId,
+        (unsigned long long)(d.DedicatedVideoMemory / (1024 * 1024)),
+        (unsigned long)d.AdapterLuid.HighPart, (unsigned long)d.AdapterLuid.LowPart);
+
+    IDXGIFactory1 *factory = CreateSystemFactory();
+    if (!factory)
+        return true;
+
+    bool found = false;
+    for (UINT i = 0;; i++)
+    {
+        IDXGIAdapter1 *sys = nullptr;
+        if (factory->EnumAdapters1(i, &sys) == DXGI_ERROR_NOT_FOUND)
+            break;
+        if (!sys)
+            break;
+        DXGI_ADAPTER_DESC1 sd = {};
+        if (SUCCEEDED(sys->GetDesc1(&sd)) &&
+            sd.AdapterLuid.HighPart == d.AdapterLuid.HighPart &&
+            sd.AdapterLuid.LowPart == d.AdapterLuid.LowPart)
+            found = true;
+        sys->Release();
+        if (found)
+            break;
+    }
+    factory->Release();
+
+    if (!found)
+    {
+        Log("  WARNING: caller adapter LUID is not in the system adapter list (foreign DXGI).");
+        Log("  WARNING: ignored it and will use a system-enumerated adapter instead.");
+    }
+    return found;
+}
+
+static void LogAdapterInventory()
+{
+    IDXGIFactory1 *factory = CreateSystemFactory();
+    if (!factory)
+    {
+        Log("  adapter inventory: unavailable");
+        return;
+    }
+    Log("  ---- system DXGI adapters ----");
+    for (UINT i = 0;; i++)
+    {
+        IDXGIAdapter1 *adapter = nullptr;
+        HRESULT hr = factory->EnumAdapters1(i, &adapter);
+        if (hr == DXGI_ERROR_NOT_FOUND)
+            break;
+        if (FAILED(hr))
+        {
+            Log("  EnumAdapters1(%u) failed hr=0x%08X", i, (UINT)hr);
+            break;
+        }
+        DXGI_ADAPTER_DESC1 d = {};
+        if (SUCCEEDED(adapter->GetDesc1(&d)))
+        {
+            char name[256];
+            WideToAnsi(d.Description, name, sizeof(name));
+            Log("  [%u] '%s' vendor=0x%04X device=0x%04X subsys=0x%08X rev=%u",
+                i, name, d.VendorId, d.DeviceId, d.SubSysId, d.Revision);
+            Log("      vram=%lluMB shared=%lluMB flags=0x%X outputs=%u luid=%08lX:%08lX",
+                (unsigned long long)(d.DedicatedVideoMemory / (1024 * 1024)),
+                (unsigned long long)(d.SharedSystemMemory / (1024 * 1024)),
+                d.Flags, CountAdapterOutputs(adapter),
+                (unsigned long)d.AdapterLuid.HighPart, (unsigned long)d.AdapterLuid.LowPart);
+        }
+        adapter->Release();
+    }
+    factory->Release();
+}
+
+// ======================= 懒初始化 =======================
+static void EnsureInit()
+{
+    static std::once_flag once;
+    std::call_once(once, []() {
+        if (g_selfPath[0] == 0)
+        {
+            wchar_t p[MAX_PATH];
+            if (GetModuleFileNameW(GetModuleHandleW(L"d3d11.dll"), p, MAX_PATH) > 0)
+                wcsncpy_s(g_selfPath, p, _TRUNCATE);
+        }
+        if (g_logPath[0] == 0)
+            SetLogPathFromModule(g_selfPath);
+
+        Log("==== proxy d3d11.dll v%s : first API call ====", kVersion);
+        char selfA[MAX_PATH * 2];
+        WideToAnsi(g_selfPath, selfA, sizeof(selfA));
+        Log("  proxy module : %s (pid=%lu)", selfA, GetCurrentProcessId());
+
+        wchar_t exe[MAX_PATH];
+        if (GetModuleFileNameW(nullptr, exe, MAX_PATH) > 0)
+        {
+            char exeA[MAX_PATH * 2];
+            WideToAnsi(exe, exeA, sizeof(exeA));
+            Log("  host process : %s", exeA);
+        }
+
+        // 实际生效的模块来源（游戏目录优先于 System32，可据此判断是否被劫持）
+        LogModuleOf("d3d11.dll");
+        LogModuleOf("dxgi.dll");
+        LogShadowingFiles();
+
+        g_realD3D11 = LoadSystemModule(L"d3d11.dll");
+        if (g_realD3D11)
+        {
+            g_realCreateDevice = (PFN_D3D11CreateDevice)GetProcAddress(g_realD3D11, "D3D11CreateDevice");
+            g_realCreateDeviceAndSwapChain = (PFN_D3D11CreateDeviceAndSwapChain)GetProcAddress(
+                g_realD3D11, "D3D11CreateDeviceAndSwapChain");
+        }
+        if (!g_realCreateDevice || !g_realCreateDeviceAndSwapChain)
+            Log("  FATAL: cannot resolve real D3D11CreateDevice* (module=%p, err=%lu)",
+                (void *)g_realD3D11, GetLastError());
+
+        g_realDxgi = LoadSystemModule(L"dxgi.dll");
+        if (g_realDxgi)
+            g_createFactory1 = (PFN_CreateDXGIFactory1)GetProcAddress(g_realDxgi, "CreateDXGIFactory1");
+        if (!g_createFactory1)
+            Log("  WARNING: cannot resolve CreateDXGIFactory1 from System32\\dxgi.dll (err=%lu)",
+                GetLastError());
+
+        LogAdapterInventory();
+        Log("==== init done ====");
+    });
+}
+
+// ======================= feature level 合并 =======================
+static const int kMaxLevels = 16;
+
+static void MergeFeatureLevels(const D3D_FEATURE_LEVEL *req, UINT reqCount,
+                               D3D_FEATURE_LEVEL *out, UINT *outCount)
+{
+    static const D3D_FEATURE_LEVEL ladder[] = {
+        D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_10_1, D3D_FEATURE_LEVEL_10_0,
+        D3D_FEATURE_LEVEL_9_3, D3D_FEATURE_LEVEL_9_2, D3D_FEATURE_LEVEL_9_1};
+    D3D_FEATURE_LEVEL buf[kMaxLevels];
+    UINT n = 0;
+
+    auto add = [&](D3D_FEATURE_LEVEL lv) {
+        for (UINT i = 0; i < n; i++)
+            if (buf[i] == lv)
+                return;
+        if (n < kMaxLevels)
+            buf[n++] = lv;
+    };
+
+    for (UINT i = 0; i < reqCount; i++)
+        add(req[i]);
+    for (D3D_FEATURE_LEVEL lv : ladder)
+        add(lv);
+
+    std::sort(buf, buf + n, [](D3D_FEATURE_LEVEL a, D3D_FEATURE_LEVEL b) { return a > b; });
+    memcpy(out, buf, n * sizeof(D3D_FEATURE_LEVEL));
+    *outCount = n;
+}
+
 static void ReleaseDeviceObjects(ID3D11Device **ppDev, ID3D11DeviceContext **ppCtx)
 {
     if (ppCtx && *ppCtx)
@@ -209,29 +542,21 @@ static bool Acceptable(HRESULT hr, const D3D_FEATURE_LEVEL *pOut)
     return SUCCEEDED(hr) && (pOut == nullptr || *pOut >= D3D_FEATURE_LEVEL_10_1);
 }
 
-static const char *LevelText(const D3D_FEATURE_LEVEL *pOut)
+// 枚举全部系统适配器，探测可达到的最高 feature level，返回最佳适配器（已 AddRef）
+static IDXGIAdapter *FindBestAdapter(const D3D_FEATURE_LEVEL *levels, UINT count, UINT flags)
 {
-    return pOut ? LevelName(*pOut) : "(not requested)";
-}
-
-// 枚举全部 DXGI 适配器，探测可达到的最高 feature level，返回最佳适配器（已 AddRef）
-static IDXGIAdapter *FindBestAdapter(const D3D_FEATURE_LEVEL *levels, UINT count)
-{
-    IDXGIFactory1 *factory = nullptr;
-    HRESULT hr = CreateDXGIFactory1(__uuidof(IDXGIFactory1), (void **)&factory);
-    if (FAILED(hr))
-    {
-        Log("FindBestAdapter: CreateDXGIFactory1 failed hr=0x%08X", (UINT)hr);
+    IDXGIFactory1 *factory = CreateSystemFactory();
+    if (!factory)
         return nullptr;
-    }
 
     IDXGIAdapter *best = nullptr;
     D3D_FEATURE_LEVEL bestLevel = D3D_FEATURE_LEVEL_9_1;
 
+    Log("  probing adapters:");
     for (UINT i = 0;; i++)
     {
         IDXGIAdapter1 *adapter = nullptr;
-        hr = factory->EnumAdapters1(i, &adapter);
+        HRESULT hr = factory->EnumAdapters1(i, &adapter);
         if (hr == DXGI_ERROR_NOT_FOUND)
             break;
         if (FAILED(hr))
@@ -240,16 +565,16 @@ static IDXGIAdapter *FindBestAdapter(const D3D_FEATURE_LEVEL *levels, UINT count
         DXGI_ADAPTER_DESC1 desc = {};
         adapter->GetDesc1(&desc);
         char descA[256] = "?";
-        WideCharToMultiByte(CP_ACP, 0, desc.Description, -1, descA, sizeof(descA), nullptr, nullptr);
+        WideToAnsi(desc.Description, descA, sizeof(descA));
 
         D3D_FEATURE_LEVEL outLevel = D3D_FEATURE_LEVEL_9_1;
         ID3D11Device *probe = nullptr;
         ID3D11DeviceContext *ctx = nullptr;
-        HRESULT h = g_realCreateDevice(adapter, D3D_DRIVER_TYPE_UNKNOWN, nullptr, 0,
+        HRESULT h = g_realCreateDevice(adapter, D3D_DRIVER_TYPE_UNKNOWN, nullptr, flags,
                                        levels, count, D3D11_SDK_VERSION, &probe, &outLevel, &ctx);
         if (SUCCEEDED(h))
         {
-            Log("  adapter[%u] '%s' -> feature level %s", i, descA, LevelName(outLevel));
+            Log("    [%u] '%s' -> %s", i, descA, LevelName(outLevel));
             if (outLevel > bestLevel)
             {
                 if (best)
@@ -261,7 +586,7 @@ static IDXGIAdapter *FindBestAdapter(const D3D_FEATURE_LEVEL *levels, UINT count
         }
         else
         {
-            Log("  adapter[%u] '%s' probe failed hr=0x%08X", i, descA, (UINT)h);
+            Log("    [%u] '%s' probe failed hr=0x%08X(%s)", i, descA, (UINT)h, HrName(h));
         }
         if (probe)
             probe->Release();
@@ -270,7 +595,130 @@ static IDXGIAdapter *FindBestAdapter(const D3D_FEATURE_LEVEL *levels, UINT count
         adapter->Release();
     }
     factory->Release();
+
+    if (best)
+        Log("  best adapter -> feature level %s", LevelName(bestLevel));
+    else
+        Log("  best adapter -> none (no adapter could create a device)");
     return best;
+}
+
+// ======================= 交换链参数降级 =======================
+enum
+{
+    kFixSamples = 0x01,
+    kFixEffect = 0x02,
+    kFixWindowed = 0x04,
+    kFixBufferCount = 0x08,
+    kFixFormat = 0x10,
+    kFixFlags = 0x20,
+};
+
+// 把调用方的交换链描述降级为兼容性最好的组合；返回被改动项的位掩码
+static UINT SanitizeSwapChainDesc(DXGI_SWAP_CHAIN_DESC *d)
+{
+    if (!d)
+        return 0;
+    UINT changes = 0;
+
+    if (d->SampleDesc.Count != 1 || d->SampleDesc.Quality != 0)
+    {
+        d->SampleDesc.Count = 1;
+        d->SampleDesc.Quality = 0;
+        changes |= kFixSamples;
+    }
+
+    // FLIP_SEQUENTIAL(3) / FLIP_DISCARD(4) 对 BufferCount 与描述要求更严，
+    // 退回 Blt 模型（DISCARD/SEQUENTIAL）兼容性最好。
+    if ((UINT)d->SwapEffect >= 3)
+    {
+        d->SwapEffect = DXGI_SWAP_EFFECT_DISCARD;
+        changes |= kFixEffect;
+    }
+    if (d->BufferCount < 1)
+    {
+        d->BufferCount = 1;
+        changes |= kFixBufferCount;
+    }
+
+    // 独占全屏要求显示模式受支持，老笔记本面板/外接屏常直接返回 UNSUPPORTED；
+    // 先建窗口化交换链，游戏之后仍可自行切换全屏。
+    if (!d->Windowed)
+    {
+        d->Windowed = TRUE;
+        changes |= kFixWindowed;
+    }
+
+    if (d->BufferDesc.Format == DXGI_FORMAT_UNKNOWN)
+    {
+        d->BufferDesc.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+        changes |= kFixFormat;
+    }
+
+    if (d->Flags & DXGI_SWAP_CHAIN_FLAG_ALLOW_MODE_SWITCH)
+    {
+        d->Flags &= ~DXGI_SWAP_CHAIN_FLAG_ALLOW_MODE_SWITCH;
+        changes |= kFixFlags;
+    }
+    return changes;
+}
+
+static void LogSwapChainDesc(const char *label, const DXGI_SWAP_CHAIN_DESC *d, UINT changes)
+{
+    if (!d)
+    {
+        Log("  %s: (null)", label);
+        return;
+    }
+    Log("  %s: fmt=%u size=%ux%u count=%u usage=0x%X effect=%u samples=%u/%u windowed=%d flags=0x%X hwnd=%p",
+        label, (UINT)d->BufferDesc.Format, d->BufferDesc.Width, d->BufferDesc.Height,
+        d->BufferCount, d->BufferUsage, (UINT)d->SwapEffect,
+        d->SampleDesc.Count, d->SampleDesc.Quality, (int)d->Windowed, d->Flags,
+        (void *)d->OutputWindow);
+    if (changes)
+    {
+        char flagsText[128] = "";
+        if (changes & kFixSamples)
+            strcat_s(flagsText, "samples ");
+        if (changes & kFixEffect)
+            strcat_s(flagsText, "effect ");
+        if (changes & kFixWindowed)
+            strcat_s(flagsText, "windowed ");
+        if (changes & kFixBufferCount)
+            strcat_s(flagsText, "buffercount ");
+        if (changes & kFixFormat)
+            strcat_s(flagsText, "format ");
+        if (changes & kFixFlags)
+            strcat_s(flagsText, "flags ");
+        Log("  %s -> degraded (%s)", label, flagsText);
+    }
+}
+
+// ======================= 单次尝试 =======================
+static HRESULT TryCreateDevice(const char *tag, IDXGIAdapter *adapter, D3D_DRIVER_TYPE driver,
+                               HMODULE software, UINT flags, const D3D_FEATURE_LEVEL *levels,
+                               UINT levelCount, UINT sdkVersion, ID3D11Device **ppDevice,
+                               D3D_FEATURE_LEVEL *pFeatureLevel, ID3D11DeviceContext **ppContext)
+{
+    HRESULT hr = g_realCreateDevice(adapter, driver, software, flags, levels, levelCount,
+                                    sdkVersion, ppDevice, pFeatureLevel, ppContext);
+    Log("  [%s] adapter=%p driver=%d -> hr=0x%08X(%s) level=%s",
+        tag, (void *)adapter, (int)driver, (UINT)hr, HrName(hr), LevelText(pFeatureLevel));
+    return hr;
+}
+
+static HRESULT TryCreateDeviceAndSwapChain(
+    const char *tag, IDXGIAdapter *adapter, D3D_DRIVER_TYPE driver, HMODULE software, UINT flags,
+    const D3D_FEATURE_LEVEL *levels, UINT levelCount, UINT sdkVersion,
+    const DXGI_SWAP_CHAIN_DESC *desc, IDXGISwapChain **ppSwapChain, ID3D11Device **ppDevice,
+    D3D_FEATURE_LEVEL *pFeatureLevel, ID3D11DeviceContext **ppContext)
+{
+    HRESULT hr = g_realCreateDeviceAndSwapChain(adapter, driver, software, flags, levels, levelCount,
+                                                sdkVersion, desc, ppSwapChain, ppDevice,
+                                                pFeatureLevel, ppContext);
+    Log("  [%s] adapter=%p driver=%d -> hr=0x%08X(%s) level=%s",
+        tag, (void *)adapter, (int)driver, (UINT)hr, HrName(hr), LevelText(pFeatureLevel));
+    return hr;
 }
 
 // ======================= Hook 的实现 =======================
@@ -290,43 +738,69 @@ extern "C" HRESULT WINAPI D3D11CreateDevice(
     UINT mergedCount = 0;
     MergeFeatureLevels(pFeatureLevels, FeatureLevels, merged, &mergedCount);
 
-    char lvBuf[256];
-    FormatLevels(lvBuf, sizeof(lvBuf), merged, mergedCount);
-    Log("D3D11CreateDevice(adapter=%p, driver=%d, flags=0x%X) levels=[%s]",
-        (void *)pAdapter, (int)DriverType, Flags, lvBuf);
+    Log("D3D11CreateDevice(adapter=%p, driver=%d, flags=0x%X, sdk=%u)",
+        (void *)pAdapter, (int)DriverType, Flags, SDKVersion);
+    LogLevels("caller levels", pFeatureLevels, pFeatureLevels ? FeatureLevels : 0);
+    LogLevels("merged levels", merged, mergedCount);
 
-    HRESULT hr = g_realCreateDevice(pAdapter, DriverType, Software, Flags, merged, mergedCount,
-                                    SDKVersion, ppDevice, pFeatureLevel, ppImmediateContext);
-    if (Acceptable(hr, pFeatureLevel))
+    const bool adapterTrusted = LogCallerAdapter(pAdapter);
+    HRESULT lastHr = E_FAIL;
+
+    if (adapterTrusted)
     {
-        Log("  -> ok, hr=0x%08X level=%s", (UINT)hr, LevelText(pFeatureLevel));
-        return hr;
-    }
-
-    Log("  initial hr=0x%08X level=%s (<10_1), retrying with best adapter",
-        (UINT)hr, LevelText(pFeatureLevel));
-
-    ReleaseDeviceObjects(ppDevice, ppImmediateContext);
-    IDXGIAdapter *best = FindBestAdapter(merged, mergedCount);
-    if (best)
-    {
-        hr = g_realCreateDevice(best, D3D_DRIVER_TYPE_UNKNOWN, nullptr, Flags, merged, mergedCount,
-                                SDKVersion, ppDevice, pFeatureLevel, ppImmediateContext);
-        best->Release();
-        if (Acceptable(hr, pFeatureLevel))
+        lastHr = TryCreateDevice("caller-params", pAdapter, DriverType, Software, Flags, merged,
+                                 mergedCount, SDKVersion, ppDevice, pFeatureLevel,
+                                 ppImmediateContext);
+        if (Acceptable(lastHr, pFeatureLevel))
         {
-            Log("  -> ok via best adapter, level=%s", LevelText(pFeatureLevel));
-            return hr;
+            Log("  RESULT: ok via caller-params, level=%s", LevelText(pFeatureLevel));
+            return lastHr;
         }
-        Log("  best-adapter retry hr=0x%08X level=%s, falling back to WARP",
-            (UINT)hr, LevelText(pFeatureLevel));
         ReleaseDeviceObjects(ppDevice, ppImmediateContext);
     }
 
-    hr = g_realCreateDevice(nullptr, D3D_DRIVER_TYPE_WARP, nullptr, Flags, merged, mergedCount,
-                            SDKVersion, ppDevice, pFeatureLevel, ppImmediateContext);
-    Log("  WARP fallback hr=0x%08X level=%s", (UINT)hr, LevelText(pFeatureLevel));
-    return hr;
+    IDXGIAdapter *best = FindBestAdapter(merged, mergedCount, Flags);
+    if (best)
+    {
+        lastHr = TryCreateDevice("best-adapter", best, D3D_DRIVER_TYPE_UNKNOWN, nullptr, Flags,
+                                 merged, mergedCount, SDKVersion, ppDevice, pFeatureLevel,
+                                 ppImmediateContext);
+        best->Release();
+        if (Acceptable(lastHr, pFeatureLevel))
+        {
+            Log("  RESULT: ok via best-adapter, level=%s", LevelText(pFeatureLevel));
+            return lastHr;
+        }
+        ReleaseDeviceObjects(ppDevice, ppImmediateContext);
+    }
+
+    if (DriverType != D3D_DRIVER_TYPE_HARDWARE || pAdapter != nullptr)
+    {
+        lastHr = TryCreateDevice("default-hardware", nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr,
+                                 Flags, merged, mergedCount, SDKVersion, ppDevice, pFeatureLevel,
+                                 ppImmediateContext);
+        if (Acceptable(lastHr, pFeatureLevel))
+        {
+            Log("  RESULT: ok via default-hardware, level=%s", LevelText(pFeatureLevel));
+            return lastHr;
+        }
+        ReleaseDeviceObjects(ppDevice, ppImmediateContext);
+    }
+
+    if (DriverType == D3D_DRIVER_TYPE_WARP)
+    {
+        Log("  RESULT: FAILED (caller already requested WARP)");
+        return lastHr;
+    }
+
+    lastHr = TryCreateDevice("warp", nullptr, D3D_DRIVER_TYPE_WARP, nullptr, Flags, merged,
+                             mergedCount, SDKVersion, ppDevice, pFeatureLevel, ppImmediateContext);
+    if (Acceptable(lastHr, pFeatureLevel))
+        Log("  RESULT: ok via WARP(software), level=%s (hardware paths unavailable, expect low fps)",
+            LevelText(pFeatureLevel));
+    else
+        Log("  RESULT: FAILED on every path (caller / best adapter / default hardware / WARP)");
+    return lastHr;
 }
 
 extern "C" HRESULT WINAPI D3D11CreateDeviceAndSwapChain(
@@ -344,48 +818,107 @@ extern "C" HRESULT WINAPI D3D11CreateDeviceAndSwapChain(
     UINT mergedCount = 0;
     MergeFeatureLevels(pFeatureLevels, FeatureLevels, merged, &mergedCount);
 
-    char lvBuf[256];
-    FormatLevels(lvBuf, sizeof(lvBuf), merged, mergedCount);
-    Log("D3D11CreateDeviceAndSwapChain(adapter=%p, driver=%d, flags=0x%X) levels=[%s]",
-        (void *)pAdapter, (int)DriverType, Flags, lvBuf);
+    Log("D3D11CreateDeviceAndSwapChain(adapter=%p, driver=%d, flags=0x%X, sdk=%u)",
+        (void *)pAdapter, (int)DriverType, Flags, SDKVersion);
+    LogLevels("caller levels", pFeatureLevels, pFeatureLevels ? FeatureLevels : 0);
+    LogLevels("merged levels", merged, mergedCount);
+    LogSwapChainDesc("swapchain", pSwapChainDesc, 0);
 
-    HRESULT hr = g_realCreateDeviceAndSwapChain(
-        pAdapter, DriverType, Software, Flags, merged, mergedCount, SDKVersion,
-        pSwapChainDesc, ppSwapChain, ppDevice, pFeatureLevel, ppImmediateContext);
-    if (Acceptable(hr, pFeatureLevel))
+    const bool adapterTrusted = LogCallerAdapter(pAdapter);
+    HRESULT lastHr = E_FAIL;
+
+    if (adapterTrusted)
     {
-        Log("  -> ok, hr=0x%08X level=%s", (UINT)hr, LevelText(pFeatureLevel));
-        return hr;
-    }
-
-    Log("  initial hr=0x%08X level=%s (<10_1), retrying with best adapter",
-        (UINT)hr, LevelText(pFeatureLevel));
-
-    ReleaseDeviceObjects(ppDevice, ppImmediateContext);
-    ReleaseSwapChain(ppSwapChain);
-    IDXGIAdapter *best = FindBestAdapter(merged, mergedCount);
-    if (best)
-    {
-        hr = g_realCreateDeviceAndSwapChain(
-            best, D3D_DRIVER_TYPE_UNKNOWN, nullptr, Flags, merged, mergedCount, SDKVersion,
+        lastHr = TryCreateDeviceAndSwapChain(
+            "caller-params", pAdapter, DriverType, Software, Flags, merged, mergedCount, SDKVersion,
             pSwapChainDesc, ppSwapChain, ppDevice, pFeatureLevel, ppImmediateContext);
-        best->Release();
-        if (Acceptable(hr, pFeatureLevel))
+        if (Acceptable(lastHr, pFeatureLevel))
         {
-            Log("  -> ok via best adapter, level=%s", LevelText(pFeatureLevel));
-            return hr;
+            Log("  RESULT: ok via caller-params, level=%s", LevelText(pFeatureLevel));
+            return lastHr;
         }
-        Log("  best-adapter retry hr=0x%08X level=%s, falling back to WARP",
-            (UINT)hr, LevelText(pFeatureLevel));
         ReleaseDeviceObjects(ppDevice, ppImmediateContext);
         ReleaseSwapChain(ppSwapChain);
     }
 
-    hr = g_realCreateDeviceAndSwapChain(
-        nullptr, D3D_DRIVER_TYPE_WARP, nullptr, Flags, merged, mergedCount, SDKVersion,
-        pSwapChainDesc, ppSwapChain, ppDevice, pFeatureLevel, ppImmediateContext);
-    Log("  WARP fallback hr=0x%08X level=%s", (UINT)hr, LevelText(pFeatureLevel));
-    return hr;
+    // 降级交换链参数（采样/翻转模型/全屏/格式），只在原描述不兼容时使用
+    DXGI_SWAP_CHAIN_DESC saneDesc = {};
+    bool hasSaneDesc = false;
+    if (pSwapChainDesc)
+    {
+        saneDesc = *pSwapChainDesc;
+        const UINT saneChanges = SanitizeSwapChainDesc(&saneDesc);
+        hasSaneDesc = saneChanges != 0;
+        if (hasSaneDesc)
+            LogSwapChainDesc("swapchain(degraded)", &saneDesc, saneChanges);
+    }
+
+    IDXGIAdapter *best = FindBestAdapter(merged, mergedCount, Flags);
+    if (best)
+    {
+        lastHr = TryCreateDeviceAndSwapChain(
+            "best-adapter", best, D3D_DRIVER_TYPE_UNKNOWN, nullptr, Flags, merged, mergedCount,
+            SDKVersion, pSwapChainDesc, ppSwapChain, ppDevice, pFeatureLevel, ppImmediateContext);
+        if (Acceptable(lastHr, pFeatureLevel))
+        {
+            best->Release();
+            Log("  RESULT: ok via best-adapter, level=%s", LevelText(pFeatureLevel));
+            return lastHr;
+        }
+        ReleaseDeviceObjects(ppDevice, ppImmediateContext);
+        ReleaseSwapChain(ppSwapChain);
+
+        if (hasSaneDesc)
+        {
+            lastHr = TryCreateDeviceAndSwapChain(
+                "best-adapter+degraded-desc", best, D3D_DRIVER_TYPE_UNKNOWN, nullptr, Flags, merged,
+                mergedCount, SDKVersion, &saneDesc, ppSwapChain, ppDevice, pFeatureLevel,
+                ppImmediateContext);
+            if (Acceptable(lastHr, pFeatureLevel))
+            {
+                best->Release();
+                Log("  RESULT: ok via best-adapter + degraded swapchain, level=%s",
+                    LevelText(pFeatureLevel));
+                return lastHr;
+            }
+            ReleaseDeviceObjects(ppDevice, ppImmediateContext);
+            ReleaseSwapChain(ppSwapChain);
+        }
+        best->Release();
+    }
+
+    if (hasSaneDesc && (DriverType != D3D_DRIVER_TYPE_HARDWARE || pAdapter != nullptr))
+    {
+        lastHr = TryCreateDeviceAndSwapChain(
+            "default-hardware+degraded-desc", nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr, Flags,
+            merged, mergedCount, SDKVersion, &saneDesc, ppSwapChain, ppDevice, pFeatureLevel,
+            ppImmediateContext);
+        if (Acceptable(lastHr, pFeatureLevel))
+        {
+            Log("  RESULT: ok via default-hardware + degraded swapchain, level=%s",
+                LevelText(pFeatureLevel));
+            return lastHr;
+        }
+        ReleaseDeviceObjects(ppDevice, ppImmediateContext);
+        ReleaseSwapChain(ppSwapChain);
+    }
+
+    if (DriverType != D3D_DRIVER_TYPE_WARP)
+    {
+        lastHr = TryCreateDeviceAndSwapChain(
+            "warp", nullptr, D3D_DRIVER_TYPE_WARP, nullptr, Flags, merged, mergedCount, SDKVersion,
+            hasSaneDesc ? &saneDesc : pSwapChainDesc, ppSwapChain, ppDevice, pFeatureLevel,
+            ppImmediateContext);
+        if (Acceptable(lastHr, pFeatureLevel))
+            Log("  RESULT: ok via WARP(software), level=%s (hardware paths unavailable, expect low fps)",
+                LevelText(pFeatureLevel));
+        else
+            Log("  RESULT: FAILED on every path (caller / best adapter / degraded swapchain / WARP)");
+        return lastHr;
+    }
+
+    Log("  RESULT: FAILED (caller already requested WARP)");
+    return lastHr;
 }
 
 // ======================= 其余导出的通用转发桩 =======================
@@ -422,6 +955,7 @@ DEFINE_FORWARD_STUB(D3DKMTDestroyAllocation)
 DEFINE_FORWARD_STUB(D3DKMTDestroyContext)
 DEFINE_FORWARD_STUB(D3DKMTDestroyDevice)
 DEFINE_FORWARD_STUB(D3DKMTDestroySynchronizationObject)
+DEFINE_FORWARD_STUB(D3DKMTPresent)
 DEFINE_FORWARD_STUB(D3DKMTEscape)
 DEFINE_FORWARD_STUB(D3DKMTGetContextSchedulingPriority)
 DEFINE_FORWARD_STUB(D3DKMTGetDeviceState)
@@ -432,7 +966,6 @@ DEFINE_FORWARD_STUB(D3DKMTGetSharedPrimaryHandle)
 DEFINE_FORWARD_STUB(D3DKMTLock)
 DEFINE_FORWARD_STUB(D3DKMTOpenAdapterFromHdc)
 DEFINE_FORWARD_STUB(D3DKMTOpenResource)
-DEFINE_FORWARD_STUB(D3DKMTPresent)
 DEFINE_FORWARD_STUB(D3DKMTQueryAdapterInfo)
 DEFINE_FORWARD_STUB(D3DKMTQueryAllocationResidency)
 DEFINE_FORWARD_STUB(D3DKMTQueryResourceInfo)
@@ -455,9 +988,33 @@ DEFINE_FORWARD_STUB(EnableFeatureLevelUpgrade)
 DEFINE_FORWARD_STUB(OpenAdapter10)
 DEFINE_FORWARD_STUB(OpenAdapter10_2)
 
-// DllMain 不做重活（避免 loader lock），全部按需懒初始化
-BOOL WINAPI DllMain(HINSTANCE, DWORD reason, LPVOID)
+// DllMain：只做"加载标记"这一步裸 Win32 写文件，其余全部按需懒初始化。
+// 有了这行标记，才能区分"代理没被加载"与"加载了但调用失败"。
+BOOL WINAPI DllMain(HINSTANCE instance, DWORD reason, LPVOID reserved)
 {
-    (void)reason;
+    if (reason == DLL_PROCESS_ATTACH)
+    {
+        DisableThreadLibraryCalls(instance);
+        wchar_t path[MAX_PATH];
+        if (GetModuleFileNameW(instance, path, MAX_PATH) > 0)
+        {
+            wcsncpy_s(g_selfPath, path, _TRUNCATE);
+            SetLogPathFromModule(g_selfPath);
+            char ansiPath[MAX_PATH * 2];
+            WideToAnsi(g_selfPath, ansiPath, sizeof(ansiPath));
+            char line[1024];
+            _snprintf_s(line, sizeof(line), _TRUNCATE,
+                        "===== proxy d3d11.dll v%s loaded: pid=%lu =====", kVersion,
+                        GetCurrentProcessId());
+            RawLogStamp(line);
+            _snprintf_s(line, sizeof(line), _TRUNCATE, "      module path: %s", ansiPath);
+            RawLog(line);
+        }
+    }
+    else if (reason == DLL_PROCESS_DETACH && reserved == nullptr)
+    {
+        // reserved != nullptr 表示进程正在退出，此时不做任何文件 IO，避免拖慢退出
+        RawLogStamp("===== proxy d3d11.dll unloaded (FreeLibrary) =====");
+    }
     return TRUE;
 }

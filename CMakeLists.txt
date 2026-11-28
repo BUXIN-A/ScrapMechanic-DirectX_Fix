@@ -29,14 +29,16 @@ add_library(d3d11 SHARED
   src/d3d11.def
 )
 set_target_properties(d3d11 PROPERTIES OUTPUT_NAME "d3d11")
-target_link_libraries(d3d11 PRIVATE dxgi)
+# 不链接 dxgi.lib：代理改为全路径 LoadLibrary(System32\dxgi.dll) + GetProcAddress
+# 取 CreateDXGIFactory1，避免游戏目录里的第三方 dxgi.dll（DXVK 等）通过基名劫持，
+# 也保证我们枚举到的是系统真实适配器。产物依赖只剩 KERNEL32.dll。
 target_compile_definitions(d3d11 PRIVATE _CRT_SECURE_NO_WARNINGS)
 # 通过 .def 导出，避免自动导出
 set_target_properties(d3d11 PROPERTIES WINDOWS_EXPORT_ALL_SYMBOLS OFF)
 
-# ---- 测试工具：不链接 d3d11.lib/dxgi.lib，仅通过 LoadLibrary 加载代理 ----
+# ---- 测试工具：不链接 d3d11.lib，仅通过 LoadLibrary 加载代理 ----
 add_executable(dxhook_test test/dxhook_test.cpp)
-target_link_libraries(dxhook_test PRIVATE user32)
+target_link_libraries(dxhook_test PRIVATE user32 dxgi)
 target_compile_definitions(dxhook_test PRIVATE _CRT_SECURE_NO_WARNINGS)
 
 # ---- 工具链相关选项 ----
