@@ -2,8 +2,8 @@
 
 # Scrap Mechanic DirectX Feature Level Fix
 
-[![Release](https://img.shields.io/github/v/release/BUXIN-A/ScrapMechanic-DirectX_Fix?label=release)](https://github.com/BUXIN-A/ScrapMechanic-DirectX_Fix/releases)
-[![Platform](https://img.shields.io/badge/platform-Windows%20x64-0078D6)](https://github.com/BUXIN-A/ScrapMechanic-DirectX_Fix/releases)
+[![Release](https://img.shields.io/badge/release-v1.2-blue)](https://github.com/BUXIN-A/ScrapMechanic-DirectX_Fix/releases/latest)
+[![Platform](https://img.shields.io/badge/platform-Windows%20x64-0078D6)](https://github.com/BUXIN-A/ScrapMechanic-DirectX_Fix/releases/latest)
 [![Version](https://img.shields.io/badge/dll-v1.2-brightgreen)](CHANGELOG.md)
 [![Game](https://img.shields.io/badge/game-Scrap%20Mechanic%201.0.7a-orange)](https://store.steampowered.com/app/387990/)
 
